@@ -34,7 +34,7 @@ optdepends=('wtype: paste on Wayland'
             'wl-clipboard: clipboard access on Wayland'
             'kwtype-git: paste on KDE Plasma')
 source=("handy-${pkgver}-${pkgrel}-arch-x86_64.tar.zst::https://github.com/nnfewl/Handy/releases/download/linux-v${pkgver}/handy-${pkgver}-arch-x86_64.tar.zst")
-sha256sums=('SKIP')
+sha256sums=('4cafa460ee8d4a18f15a8f2bb045eaf49e60551b7dd76a9a528f9cff044366f0')
 options=(!debug !strip)
 
 package() {

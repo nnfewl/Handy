@@ -25,7 +25,7 @@ depends=('alsa-lib'
          'libgcc'
          'libsoup3'
          'libstdc++'
-         'openssl'
+         'libssl.so=4-64'
          'vulkan-icd-loader'
          'webkit2gtk-4.1')
 optdepends=('wtype: paste on Wayland'

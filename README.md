@@ -33,6 +33,8 @@ git pull
 yay -Bi .          # or: makepkg -si
 ```
 
+Builds are linked against the current Arch repos (it's a rolling-release build), so keep the system up to date (`yay -Syu`) before installing. Each release's `deps-report.txt` lists the exact libraries it links.
+
 The package is named `handy-fork-bin` (it `provides=handy` and conflicts with the AUR `handy` / `handy-bin`). The name is unique on purpose, so `yay -Syu` never swaps it for an AUR package of the same name.
 
 Handy's in-app self-updater is disabled for this package, because updates come through pacman.

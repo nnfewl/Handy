@@ -267,6 +267,12 @@ jobs:
             sed -i "s/^pkgrel=.*/pkgrel=$((old_rel + 1))/" PKGBUILD
           fi
           sed -i "s/^sha256sums=.*/sha256sums=('${SHA256}')/" PKGBUILD
+          # Pin the OpenSSL soname the binary was linked against, so pacman
+          # refuses to install it next to an older/newer libssl.
+          ssl_major=$(grep -oP '^libssl\.so\.\K[0-9]+' dist/deps-report.txt || true)
+          if [[ -n "$ssl_major" ]]; then
+            sed -i "s/'libssl\.so=[0-9]*-64'/'libssl.so=${ssl_major}-64'/" PKGBUILD
+          fi
           git add PKGBUILD
           if git commit -m "pkgver: ${UPSTREAM_VERSION}"; then
             git push origin HEAD:pipeline

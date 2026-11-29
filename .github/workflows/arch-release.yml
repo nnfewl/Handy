@@ -93,7 +93,7 @@ jobs:
             exit 1
           fi
 
-          git push origin --tags || echo "::warning::could not push all upstream tags"
+          git push origin --tags || echo "::warning::could not push all upstream tags (add a SYNC_PAT secret with repo + workflow scopes)"
 
   # -------------------------------------------------------------------
   # detect-upstream: latest upstream release vs. our linux-v* releases

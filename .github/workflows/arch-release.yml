@@ -1,0 +1,291 @@
+name: Sync upstream and release Arch build
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild even if a release for the latest upstream version exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: arch-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: cjpais/Handy
+  # Keep gh commands on this fork even after adding the upstream remote.
+  GH_REPO: ${{ github.repository }}
+  THIS_WORKFLOW: .github/workflows/arch-release.yml
+
+jobs:
+  # -------------------------------------------------------------------
+  # sync-fork: fast-forward main + mirror upstream release tags.
+  # Runs every time, independent of whether a build is needed.
+  # -------------------------------------------------------------------
+  sync-fork:
+    runs-on: ubuntu-24.04
+    steps:
+      # main carries upstream's workflows (main-build.yml etc. run on every push
+      # to main). They need upstream's signing secrets and would only fail and
+      # burn minutes here, so keep every workflow except this one disabled.
+      # Runs before the push so the push does not trigger them.
+      - name: Disable upstream workflows in this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow list --all --json id,path,state \
+            --jq '.[] | select(.state == "active" and .path != env.THIS_WORKFLOW
+                             and (.path | startswith(".github/workflows/"))) | "\(.id) \(.path)"' \
+          | while read -r id path; do
+              echo "disabling $path"
+              gh workflow disable "$id"
+            done
+
+      # A token with `workflow` scope (SYNC_PAT) is required to push commits
+      # that touch .github/workflows/; GITHUB_TOKEN is refused for those.
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Fast-forward main to upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_PAT: ${{ secrets.SYNC_PAT != '' }}
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+          git fetch --force upstream '+refs/tags/v*:refs/tags/v*'
+
+          if [[ "$(git rev-parse origin/main)" == "$(git rev-parse upstream/main)" ]]; then
+            echo "main already matches upstream"
+          elif git merge-base --is-ancestor origin/main upstream/main; then
+            if ! git push origin refs/remotes/upstream/main:refs/heads/main; then
+              if [[ "$HAS_PAT" != "true" ]]; then
+                echo "::error::Push refused. Upstream changed .github/workflows/, which GITHUB_TOKEN cannot push. Add a SYNC_PAT secret (classic PAT with repo + workflow scopes)."
+              fi
+              exit 1
+            fi
+          else
+            # Never force-push over commits that only exist on the fork.
+            echo "::error::main has commits that are not in upstream; refusing to overwrite them."
+            git log --oneline upstream/main..origin/main
+            title="Fork main diverged from ${UPSTREAM_REPO}"
+            if [[ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[].number')" ]]; then
+              gh issue create --title "$title" --body "\`main\` contains commits that are not in upstream, so the pipeline stopped fast-forwarding it.
+
+          Keep custom changes as patch files in \`patches/\` on the \`pipeline\` branch instead, then reset main:
+
+          \`\`\`bash
+          git fetch https://github.com/${UPSTREAM_REPO}.git main
+          git push origin FETCH_HEAD:main --force
+          \`\`\`" || echo "::warning::could not open an issue"
+            fi
+            exit 1
+          fi
+
+          git push origin --tags || echo "::warning::could not push all upstream tags"
+
+  # -------------------------------------------------------------------
+  # detect-upstream: latest upstream release vs. our linux-v* releases
+  # -------------------------------------------------------------------
+  detect-upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      upstream-tag: ${{ steps.detect.outputs.upstream-tag }}
+      upstream-version: ${{ steps.detect.outputs.upstream-version }}
+      release-tag: ${{ steps.detect.outputs.release-tag }}
+      should-build: ${{ steps.detect.outputs.should-build }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: pipeline
+      - name: Detect latest upstream release
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: bash scripts/detect-upstream.sh
+      - name: Summary
+        run: |
+          {
+            echo "### Upstream state"
+            echo "| Tag | Version | Needs build? |"
+            echo "|---|---|---|"
+            echo "| \`${{ steps.detect.outputs.upstream-tag }}\` | ${{ steps.detect.outputs.upstream-version }} | ${{ steps.detect.outputs.should-build }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------
+  # build-arch: compile in an Arch Linux container against Arch's libraries
+  # -------------------------------------------------------------------
+  build-arch:
+    needs: detect-upstream
+    if: needs.detect-upstream.outputs.should-build == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git bun nodejs rust clang cmake pkgconf zstd \
+            vulkan-devel shaderc spirv-headers glslang \
+            alsa-lib libevdev openssl \
+            gtk3 webkit2gtk-4.1 libappindicator-gtk3 librsvg gtk-layer-shell
+
+      - name: Checkout pipeline branch
+        uses: actions/checkout@v6
+        with:
+          ref: pipeline
+          path: pipeline
+
+      - name: Checkout upstream release
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.detect-upstream.outputs.upstream-tag }}
+          path: build-src
+
+      - name: Apply fork patches
+        working-directory: build-src
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/build-src"
+          shopt -s nullglob
+          patches=("$GITHUB_WORKSPACE"/pipeline/patches/*.patch)
+          if [[ ${#patches[@]} -eq 0 ]]; then
+            echo "no patches in patches/ — building upstream as-is"
+          fi
+          for p in "${patches[@]}"; do
+            echo "applying $(basename "$p")"
+            git apply --3way "$p"
+          done
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-arch-${{ hashFiles('build-src/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-arch-
+
+      - name: Build
+        env:
+          UPSTREAM_VERSION: ${{ needs.detect-upstream.outputs.upstream-version }}
+        run: bash pipeline/scripts/build-arch.sh build-src "$UPSTREAM_VERSION" dist
+
+      - name: Dependency report
+        run: |
+          {
+            echo "### Shared libraries linked by the build"
+            echo '```'
+            cat dist/deps-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handy-arch
+          path: |
+            dist/*.tar.zst
+            dist/deps-report.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # -------------------------------------------------------------------
+  # release: publish tarball + bump PKGBUILD on the pipeline branch
+  # -------------------------------------------------------------------
+  release:
+    needs: [detect-upstream, build-arch]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: pipeline
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: handy-arch
+          path: dist
+
+      - name: Checksum
+        id: sums
+        working-directory: dist
+        run: |
+          tarball=$(ls handy-*-arch-x86_64.tar.zst)
+          sha256sum "$tarball" > SHA256SUMS
+          cat SHA256SUMS
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d' ' -f1 SHA256SUMS)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.detect-upstream.outputs.release-tag }}
+          UPSTREAM_TAG: ${{ needs.detect-upstream.outputs.upstream-tag }}
+          UPSTREAM_VERSION: ${{ needs.detect-upstream.outputs.upstream-version }}
+          TARBALL: ${{ steps.sums.outputs.tarball }}
+        run: |
+          files=("dist/$TARBALL" dist/SHA256SUMS dist/deps-report.txt)
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${files[@]}" \
+              --target pipeline \
+              --title "Handy ${UPSTREAM_VERSION} (Arch Linux)" \
+              --notes "Arch Linux build of [Handy ${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPO}/releases/tag/${UPSTREAM_TAG}), compiled in an \`archlinux:base-devel\` container.
+
+          Install: clone this repo (default branch \`pipeline\`) and run \`makepkg -si\` or \`yay -Bi .\` — it downloads this prebuilt tarball, nothing is compiled locally."
+          fi
+
+      - name: Bump PKGBUILD pkgver + sha256
+        env:
+          UPSTREAM_VERSION: ${{ needs.detect-upstream.outputs.upstream-version }}
+          SHA256: ${{ steps.sums.outputs.sha256 }}
+        run: |
+          git config user.email "handy-pipeline@local"
+          git config user.name  "handy-pipeline"
+          old_ver=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          old_rel=$(sed -n 's/^pkgrel=//p' PKGBUILD)
+          old_sum=$(sed -n "s/^sha256sums=('\(.*\)')/\1/p" PKGBUILD)
+          sed -i "s/^pkgver=.*/pkgver=${UPSTREAM_VERSION}/" PKGBUILD
+          if [[ "$old_ver" != "$UPSTREAM_VERSION" ]]; then
+            sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          elif [[ "$old_sum" != "SKIP" && "$old_sum" != "$SHA256" ]]; then
+            # Same version rebuilt (force_rebuild): new pkgrel so pacman
+            # upgrades and makepkg does not reuse a cached tarball.
+            sed -i "s/^pkgrel=.*/pkgrel=$((old_rel + 1))/" PKGBUILD
+          fi
+          sed -i "s/^sha256sums=.*/sha256sums=('${SHA256}')/" PKGBUILD
+          git add PKGBUILD
+          if git commit -m "pkgver: ${UPSTREAM_VERSION}"; then
+            git push origin HEAD:pipeline
+          else
+            echo "no PKGBUILD change"
+          fi
+
+  # -------------------------------------------------------------------
+  # cleanup: keep the 5 most recent releases
+  # -------------------------------------------------------------------
+  cleanup:
+    needs: [release]
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: pipeline
+      - name: Prune old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/cleanup-releases.sh 5

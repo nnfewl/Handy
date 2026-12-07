@@ -4,7 +4,7 @@
 # that tarball. pkgver/pkgrel/sha256sums are bumped automatically by CI.
 
 pkgname=handy-fork-bin
-pkgver=0.10.2
+pkgver=0.10.3
 pkgrel=1
 pkgdesc='Offline, open source speech-to-text app (prebuilt for Arch by the nnfewl/Handy fork)'
 arch=('x86_64')
@@ -35,7 +35,7 @@ optdepends=('wtype: paste on Wayland'
             'wl-clipboard: clipboard access on Wayland'
             'kwtype-git: paste on KDE Plasma')
 source=("handy-${pkgver}-${pkgrel}-arch-x86_64.tar.zst::https://github.com/nnfewl/Handy/releases/download/linux-v${pkgver}/handy-${pkgver}-arch-x86_64.tar.zst")
-sha256sums=('4cafa460ee8d4a18f15a8f2bb045eaf49e60551b7dd76a9a528f9cff044366f0')
+sha256sums=('247dba53a37482fd45c81a4fba52a99e1c3ab1e9d6846fbe6be0813be59c00b4')
 options=(!debug !strip)
 
 package() {
